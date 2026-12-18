@@ -26,6 +26,7 @@ user_states = {}
 class UserState:
     def __init__(self):
         self.current_question = None
+        self.question_message = None
         self.score = 0
         self.total_questions = 0
         self.awaiting_answer = False
@@ -62,7 +63,7 @@ def start_health_server():
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработчик команды /start"""
     user_id = update.effective_user.id
-    user_states[user_id] = UserState()
+    user_states.setdefault(user_id, UserState())
     
     total_questions = questions_loader.get_questions_count()
     available_tasks = questions_loader.get_available_tasks()
@@ -79,7 +80,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "👋 Привет! Я бот для подготовки к ЕГЭ по русскому языку.\n\n"
         f"📚 В базе: {total_questions} заданий\n"
         f"📋 Доступно заданий: {len(available_tasks)} типов\n\n"
-        "🔹 Задания из открытого банка ФИПИ\n"
+        "🔹 Тренировочные задания\n"
         "🔹 Удобные кнопки для ответов\n"
         "🔹 Подробные объяснения\n\n"
         "Выбери режим работы:"
@@ -133,7 +134,7 @@ async def show_question(update: Update, context: ContextTypes.DEFAULT_TYPE,
     user_id = update.effective_user.id
     
     if user_id not in user_states:
-        user_states[user_id] = UserState()
+        user_states.setdefault(user_id, UserState())
     
     state = user_states[user_id]
     
@@ -155,7 +156,6 @@ async def show_question(update: Update, context: ContextTypes.DEFAULT_TYPE,
     state.current_question = question
     state.awaiting_answer = True
     state.selected_answers = []
-    state.total_questions += 1
     
     question_text = f"📌 Задание {question['task_number']}\n"
     question_text += f"📊 Сложность: {question.get('difficulty', 'medium').upper()}\n\n"
@@ -195,17 +195,19 @@ async def show_question(update: Update, context: ContextTypes.DEFAULT_TYPE,
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     if update.callback_query:
-        await update.callback_query.message.edit_text(question_text, reply_markup=reply_markup)
+        message = update.callback_query.message
+        await message.edit_text(question_text, reply_markup=reply_markup)
     else:
-        await update.message.reply_text(question_text, reply_markup=reply_markup)
+        message = await update.message.reply_text(question_text, reply_markup=reply_markup)
+    state.question_message = (message.chat_id, message.message_id)
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработчик нажатий на кнопки"""
     query = update.callback_query
-    await query.answer()
-    
     user_id = update.effective_user.id
     data = query.data
+    if data not in {"check_answer", "hint"}:
+        await query.answer()
     
     if data == "random":
         await show_question(update, context)
@@ -216,6 +218,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "about":
         await show_about(update, context)
     elif data == "main_menu":
+        state = user_states.get(user_id)
+        if is_active_question(state, query.message):
+            state.awaiting_answer = False
         await show_main_menu(update, context)
     elif data.startswith("task_"):
         task_number = int(data.split("_")[1])
@@ -235,13 +240,22 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await show_question(update, context)
 
+def is_active_question(state, message):
+    return (
+        state is not None
+        and state.awaiting_answer
+        and state.current_question is not None
+        and state.question_message == (message.chat_id, message.message_id)
+    )
+
+
 async def select_answer(update: Update, context: ContextTypes.DEFAULT_TYPE, answer_num: int):
     """Выбор ответа пользователем"""
     user_id = update.effective_user.id
     state = user_states.get(user_id)
     query = update.callback_query
     
-    if not state or not state.current_question:
+    if not is_active_question(state, query.message):
         return
     
     if answer_num in state.selected_answers:
@@ -291,8 +305,8 @@ async def check_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = user_states.get(user_id)
     query = update.callback_query
     
-    if not state or not state.current_question:
-        await query.message.reply_text("❌ Нет активного вопроса.")
+    if not is_active_question(state, query.message):
+        await query.answer("Нет активного вопроса.")
         return
     
     if not state.selected_answers:
@@ -309,6 +323,8 @@ async def check_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         is_correct = str(user_answers[0]) == str(correct)
     
+    state.awaiting_answer = False
+    state.total_questions += 1
     if is_correct:
         state.score += 1
         result_text = "🎉 Отлично! Правильный ответ!"
@@ -327,8 +343,8 @@ async def check_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
     
-    await query.message.reply_text(result_text, reply_markup=reply_markup)
-    state.awaiting_answer = False
+    await query.answer()
+    await query.message.edit_text(result_text, reply_markup=reply_markup)
 
 async def show_hint(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Показать подсказку"""
@@ -336,7 +352,8 @@ async def show_hint(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = user_states.get(user_id)
     query = update.callback_query
     
-    if not state or not state.current_question:
+    if not is_active_question(state, query.message):
+        await query.answer("Нет активного вопроса.")
         return
     
     question = state.current_question
@@ -375,8 +392,10 @@ async def show_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = user_states.get(user_id)
     query = update.callback_query
     
-    if not state or not state.current_question:
+    if not is_active_question(state, query.message):
         return
+
+    state.awaiting_answer = False
     
     question = state.current_question
     correct = question['correct_answer']
@@ -398,7 +417,7 @@ async def show_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [[InlineKeyboardButton("➡️ Следующий вопрос", callback_data="next_question")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
     
-    await query.message.reply_text(answer_text, reply_markup=reply_markup)
+    await query.message.edit_text(answer_text, reply_markup=reply_markup)
 
 async def show_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Показать статистику пользователя"""
@@ -408,7 +427,7 @@ async def show_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     stats_text = "📊 Ваша статистика:\n\n"
     stats_text += f"✅ Правильных ответов: {state.score}\n"
-    stats_text += f"📝 Всего вопросов: {state.total_questions}\n"
+    stats_text += f"📝 Проверено ответов: {state.total_questions}\n"
     
     if state.total_questions > 0:
         accuracy = (state.score / state.total_questions) * 100
@@ -438,7 +457,7 @@ async def show_about(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Этот бот поможет тебе подготовиться к ЕГЭ по русскому языку.\n\n"
         f"📚 В базе: {total_questions} заданий\n"
         f"📋 Типов заданий: {len(available_tasks)}\n\n"
-        "🔹 Задания из открытого банка ФИПИ\n"
+        "🔹 Тренировочные задания\n"
         "🔹 Удобные кнопки для ответов\n"
         "🔹 Подробные объяснения\n"
         "🔹 Статистика достижений\n\n"
@@ -455,13 +474,16 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     state = user_states.get(user_id)
     
-    if state and state.awaiting_answer and state.current_question:
+    if (state and state.awaiting_answer and state.current_question
+            and state.question_message and state.question_message[0] == update.message.chat_id):
         question = state.current_question
         
         if question.get('options') is None:
             user_answer = update.message.text.strip().lower()
             correct_answer = str(question['correct_answer']).strip().lower()
             
+            state.awaiting_answer = False
+            state.total_questions += 1
             if user_answer == correct_answer:
                 state.score += 1
                 await update.message.reply_text("🎉 Правильно! Молодец!")
@@ -472,7 +494,6 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"📖 {question['explanation']}"
                 )
             
-            state.awaiting_answer = False
             keyboard = [
                 [InlineKeyboardButton("➡️ Следующий вопрос", callback_data="next_question")],
                 [InlineKeyboardButton("🔙 В меню", callback_data="main_menu")]
@@ -512,12 +533,7 @@ def main():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     
-    try:
-        loop.run_until_complete(application.run_polling(allowed_updates=Update.ALL_TYPES))
-    except Exception as e:
-        logger.error(f"Ошибка запуска бота: {e}")
-    finally:
-        loop.close()
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == '__main__':
     main()
